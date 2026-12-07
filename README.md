@@ -1,81 +1,101 @@
 # Payout QA Lab
 
-Интеграционный стенд для тестирования выплат. Клиент отправляет заявку по HTTP. Сервис запрашивает решение по gRPC, резервирует деньги и сохраняет событие в той же транзакции SQLite. Обработчик доставляет событие из outbox. Получатель переводит выплату в состояние `settled`, а повторная доставка сохраняет итоговые остатки и журнал.
+A local payout service and integration test suite built with Python, FastAPI, gRPC, and SQLite. The suite checks that a payout affects the wallet exactly once when requests race, a dependency times out, or an event is delivered again.
 
-```mermaid
-sequenceDiagram
-    participant Client as HTTP-клиент
-    participant API as FastAPI
-    participant Policy as gRPC Policy
-    participant DB as SQLite
-    participant Worker as Обработчик outbox
-    participant Broker as Тестовый брокер
-    Client->>API: POST /payouts + Idempotency-Key
-    API->>Policy: Check(wallet, amount, currency)
-    Policy-->>API: APPROVE
-    API->>DB: Зарезервировать деньги + записать выплату и событие
-    API-->>Client: 201 accepted
-    Worker->>DB: Прочитать неопубликованное событие
-    Worker->>Broker: Опубликовать payout.accepted v1
-    Worker->>DB: Зафиксировать подтверждение публикации
-    Broker->>DB: Транзакция обработчика — settled + event_id
-    Client->>API: GET /payouts/{id}
-    API-->>Client: 200 settled
-```
+The REST API and gRPC policy service run on local sockets. Each test gets an isolated SQLite database. An in-memory broker lets the suite reproduce specific delivery failures with synthetic data.
 
-## Запуск тестов
+## Quick start
 
-Нужен Python 3.13. Команды выполняются из корня проекта.
+Requires Python 3.13. From the repository root on macOS or Linux:
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements.txt
 .venv/bin/python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. payout_lab/policy.proto
 .venv/bin/python -m pytest -q
 ```
 
-Для Windows используй `py -3.13 -m venv .venv` и `.venv\Scripts\python.exe` в последующих командах. Шаг с `protoc` генерирует Python-клиент и сервер из контракта `policy.proto`. Установка обращается к PyPI. Сам прогон использует loopback, свободные порты и временную SQLite. Данные и платёжные операции синтетические. Для запуска не нужны Docker, API-ключи или аккаунты.
+On Windows, create the environment with `py -3.13 -m venv .venv` and use `.venv\Scripts\python.exe` in the remaining commands. Installation requires access to PyPI. The tests run locally without Docker, service accounts, or API keys.
 
-## Что показывать на интервью
+## Payout lifecycle
 
-1. **Бизнес-инвариант.** При двух одновременных запросах по 70 ₽ и доступном остатке 100 ₽ в SQL остаётся один резерв на 70 ₽. Барьер внутри gRPC-стенда синхронизирует запросы до резервирования. Одинаковый ключ возвращает один ID, разные ключи дают один успешный ответ и один `409`.
-2. **Транзакционная граница.** Триггер SQLite намеренно ломает запись outbox после обновления остатка. Тест проверяет, что резерв и выплата откатились, а после удаления триггера тот же запрос проходит.
-3. **Неопределённый результат публикации.** Брокер сохранил сообщение, но подтверждение потерялось. В базе остаётся неопубликованный outbox. Новый экземпляр обработчика читает ту же базу и отправляет тот же `event_id`. Обе доставки доходят до обработчика, итоговая выплата одна.
-4. **Сбой получателя после коммита.** Обработчик уже записал выплату, но не подтвердил доставку. Повтор обрабатывается идемпотентно, что видно по суммам и таблице `processed_events`.
-5. **Отказы на границах.** Настоящий gRPC-дедлайн даёт HTTP `504`. Недоступность зависимости даёт `503`. Повтор успешно принятой заявки работает даже при недоступном policy-сервисе. Несовместимая версия события и подменённая сумма не приводят к выплате.
+```mermaid
+sequenceDiagram
+    participant Client as HTTP client
+    participant API as FastAPI
+    participant Policy as gRPC policy service
+    participant DB as SQLite
+    participant Worker as Outbox publisher
+    participant Broker as In-memory broker
+    participant Consumer as Settlement handler
 
-Для короткой демонстрации:
-
-```bash
-.venv/bin/python -m pytest -v -m resilience
-.venv/bin/python -m pytest -q --junitxml=junit.xml --alluredir=allure-results --clean-alluredir
-allure serve allure-results
+    Client->>API: POST /payouts with Idempotency-Key
+    API->>Policy: Check wallet, amount and currency
+    Policy-->>API: APPROVE
+    API->>DB: Reserve funds and insert payout and event in one transaction
+    API-->>Client: 201 with status accepted
+    Worker->>DB: Read pending outbox event
+    Worker->>Broker: Publish payout.accepted v1
+    Worker->>DB: Mark event as published
+    Broker->>Consumer: Deliver event
+    Consumer->>DB: Record event ID and settle payout in one transaction
+    Client->>API: GET payout by ID
+    API-->>Client: 200 with status settled
 ```
 
-Для последней команды нужен Allure CLI. Отчёт содержит SQL-снимки и пример события. Конфигурация GitLab CI выполняет генерацию Protobuf и сохраняет JUnit и результаты Allure.
+A successful submission moves the amount from `available` to `reserved`. Settlement moves it from `reserved` to `paid`. The client can repeat a successful request with the same idempotency key and payload to retrieve the same payout ID. The consumer tracks processed event IDs separately so that redelivery leaves the wallet unchanged.
 
-## Ручной запуск и Locust
+## Test coverage
 
-В первом терминале запусти стенд:
+The suite contains 33 pytest cases across REST and gRPC contracts, payout lifecycle, and failure recovery.
+
+| Scenario | What the test asserts |
+| --- | --- |
+| [Payout lifecycle](tests/test_lifecycle.py) | The REST response, published event, payout status, and SQL balances agree from reservation through settlement. An accepted request remains replayable when the policy service is unavailable. |
+| [REST and gRPC contracts](tests/test_contract.py) | The API rejects invalid requests without writing payout state. Direct gRPC checks cover input validation and the policy limit. The OpenAPI document declares the idempotency header and response codes. |
+| [Concurrent requests](tests/test_resilience.py) | Two requests for 7,000 minor units against a 10,000-unit wallet reserve funds once. A shared key returns the same ID. Distinct keys result in one acceptance and one insufficient-funds response. |
+| [Transactional rollback](tests/test_resilience.py) | An injected outbox insert failure rolls back the reservation and payout. The same request succeeds once the failure is removed. |
+| [Lost delivery acknowledgment](tests/test_resilience.py) | A publisher retry reuses the event ID. A consumer retry after settlement leaves balances and the processed-event record unchanged. |
+| [Dependency and event failures](tests/test_resilience.py) | A gRPC deadline maps to HTTP 504 and a policy outage to HTTP 503. Invalid event payloads cannot settle a payout. |
+
+Run the fault and concurrency cases with `.venv/bin/python -m pytest -v -m resilience`.
+
+## Run the service and load smoke
+
+Start the local API and event worker:
 
 ```bash
 .venv/bin/python -m payout_lab --port 8000
 ```
 
-Swagger UI доступен по адресу `http://127.0.0.1:8000/docs`. Пример POST требует заголовка `Idempotency-Key: demo-001` и тела:
+The OpenAPI UI is at `http://127.0.0.1:8000/docs`. Submit a payout with:
 
-```json
-{"wallet_id":"demo-wallet","amount_minor":3500,"currency":"RUB"}
+```bash
+curl -i http://127.0.0.1:8000/payouts \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: demo-001' \
+  --data '{"wallet_id":"demo-wallet","amount_minor":3500,"currency":"RUB"}'
 ```
 
-Сумма выражена в копейках. В другом терминале запусти короткий нагрузочный smoke:
+Amounts are integers in minor units. Use the returned `id` in `GET /payouts/{id}` to read the current status.
+
+Run the Locust scenario in another terminal while the service is running:
 
 ```bash
 .venv/bin/python -m locust -f locustfile.py --headless -u 4 -r 4 -t 8s --stop-timeout 4 --csv load-report
 ```
 
-Каждая итерация создаёт выплату на одну копейку с отдельного тестового кошелька, повторяет запрос с тем же ключом и проверяет переход в `settled` в течение двух секунд. Запуск завершается с ошибкой при проваленных или отсутствующих измерениях. CSV разделяет создание, повтор и проверку статуса. Сценарий рассчитан на короткий локальный прогон, измеряемые задержки зависят от машины.
+Each iteration creates a payout, repeats the request with the same key, and waits for settlement. The run fails on request errors, unexpected results, a settlement timeout, or zero samples. The CSV output records creation, replay, and status checks separately. This short run checks behavior under concurrent requests on a local machine.
 
-## Границы стенда
+## Reports and CI
 
-HTTP и gRPC проходят по реальным локальным сокетам. Outbox и финансовое состояние сохраняются в SQLite. Брокер в памяти моделирует доставку с повторами и потерю подтверждения, поэтому тесты проверяют обработчик и финансовые инварианты. Хранение сообщений при перезапуске брокера, партиции, consumer groups и поведение промышленного Kafka-кластера требуют отдельной интеграционной среды. Демонстрационное приложение привязано к loopback и использует временную базу.
+```bash
+.venv/bin/python -m pytest --junitxml=junit.xml --alluredir=allure-results --clean-alluredir
+allure serve allure-results
+```
+
+The report includes SQL snapshots and a sample event. Viewing it requires the Allure CLI. The included [GitLab CI configuration](.gitlab-ci.yml) generates the Protobuf code, runs pytest, and collects JUnit and Allure results.
+
+## Scope
+
+The broker models acknowledgment and redelivery in memory. Its queue is process-local, while SQLite persists payout and outbox state for the lifetime of the database file. Kafka persistence, partitioning, and consumer groups are outside this lab's coverage. The demo binds to loopback and uses a temporary database.
