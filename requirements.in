@@ -1,0 +1,7 @@
+allure-pytest
+fastapi
+grpcio-tools
+httpx
+locust
+pytest
+uvicorn

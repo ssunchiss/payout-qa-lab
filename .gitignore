@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+allure-results/
+junit.xml
+.env
+.env.*
+*.pem
+*.key
+*.sqlite*
+*.db
+.DS_Store
+load-report*.csv
+payout_lab/policy_pb2.py
+payout_lab/policy_pb2_grpc.py

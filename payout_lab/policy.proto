@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package payouts.v1;
+
+service Policy {
+  rpc Check (CheckRequest) returns (CheckResponse);
+}
+
+message CheckRequest {
+  string wallet_id = 1;
+  int64 amount_minor = 2;
+  string currency = 3;
+}
+
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;
+  APPROVE = 1;
+  DECLINE = 2;
+}
+
+message CheckResponse {
+  Verdict verdict = 1;
+}

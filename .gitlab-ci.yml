@@ -1,0 +1,14 @@
+image: python:3.13-slim
+
+integration:
+  script:
+    - python -m pip install --require-hashes -r requirements.txt
+    - python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. payout_lab/policy.proto
+    - python -m pytest --junitxml=junit.xml --alluredir=allure-results --clean-alluredir
+  artifacts:
+    when: always
+    reports:
+      junit: junit.xml
+    paths:
+      - allure-results/
+    expire_in: 7 days
